@@ -55,9 +55,12 @@ Config:           @nestjs/config (env-driven)
 Logging:          Nest's built-in `Logger` (pino is NOT a dependency)
 Package manager:  npm (package-lock.json — there is no pnpm lockfile)
 Build:            Nest CLI → dist/
-Deploy:           port 8086 (dev 8087). `ops/deploy.sh prod|dev`, run on the VM by
-                  the deploy-on-push watcher (see `../CLAUDE.md`). The systemd
-                  units and nginx vhosts live only on the VM, not in this repo.
+Deploy:           port 8086 (dev 8087). GitHub Actions (`.github/workflows/deploy.yml`)
+                  builds on a push to `dev` / `prod` and ships the release to the VM's
+                  `ops/ci-receive.sh` (urbancare monolith), which runs it from
+                  `~/deploy/quill-<env>/current` (README.md → Deploy, `../CLAUDE.md`).
+                  The VM builds nothing. The systemd units and nginx vhosts live only
+                  on the VM, not in this repo.
 ```
 
 ⚠️ **The Dockerfile does not build.** It runs `corepack enable && pnpm install
