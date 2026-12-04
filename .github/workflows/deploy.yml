@@ -1,59 +1,95 @@
-# Push to `prod` -> rebuilds and restarts the PRODUCTION chat server (:8086, quill.urbancare.ge).
-# Push to `dev`  -> rebuilds and restarts the DEV chat server (:8087).
+# Push to `dev`  -> builds Quill (the chat server) here and ships it to DEV (quill-dev, :8087).
+# Push to `prod` -> the same for PRODUCTION (quill, :8086).
 #
-# Restarting Quill drops every live Socket.IO session; clients reconnect, but
-# in-flight sends can fail. The dev job stays red until quill-dev.service
-# exists on the VM (see ops/README.md in urbancare-core).
+# `main` deploys nothing: promotion is fast-forwarding `prod` onto it, which
+# keeps publishing a deliberate act rather than a side effect of merging a PR.
+# Nothing is built on the VM. The build is `dist/` plus the production
+# node_modules, which goes up over ssh with a key that the VM's
+# ~/.ssh/authorized_keys pins to ops/ci-receive.sh (urbancare-monolith) for this
+# one app (`quill`). That script unpacks it as a new release under
+# ~/deploy/quill-<env>, restarts the unit, checks it answers on /swagger
+# and goes back to the release that was live if it does not come up. Run this
+# workflow by hand (Actions → Deploy → Run workflow, pick the branch) to
+# redeploy, or tick "rollback" to go back to the release before the live one.
+#
+# Settings are not part of a release: the unit still runs in the old checkout
+# (/home/urbancare/quill, /home/urbancare/quill-dev) and the app reads its .env there.
+#
+# Restarting Quill drops every live Socket.IO session (residents' web and mobile
+# chat): clients reconnect, but a send in flight can fail.
+#
+# Repository secrets: HETZNER_HOST, HETZNER_USER, HETZNER_SSH_KEY (the private
+# half of that pinned key) and HETZNER_KNOWN_HOSTS (the VM's host key line, so
+# ssh cannot be pointed at another machine).
 name: Deploy
 
 on:
   push:
     branches: [prod, dev]
+    paths-ignore: ['**.md', '.claude/**', 'ops/**']
   workflow_dispatch:
+    inputs:
+      rollback:
+        description: Go back to the release before the live one, without building
+        type: boolean
+        default: false
 
+permissions:
+  contents: read
+
+# One deploy per environment at a time, never cancelled halfway; a newer push waits.
 concurrency:
-  group: deploy-${{ github.ref_name }}
+  group: deploy-quill-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   deploy:
-    runs-on: ubuntu-latest
     if: github.ref_name == 'prod' || github.ref_name == 'dev'
+    runs-on: ubuntu-24.04
+    environment: ${{ github.ref_name }}
+    timeout-minutes: 30
     steps:
-      # Deploys also run from the VM's own crontab (ops/watch-deploy.sh), which
-      # needs no secrets. Without this guard the job would fail on every push
-      # until someone adds them, so an unconfigured repo skips quietly instead.
-      # `secrets` cannot be read in an `if:`, hence the output shuffle.
-      - name: Check for deploy credentials
-        id: creds
-        env:
-          HOST: ${{ secrets.HETZNER_HOST }}
-        run: |
-          if [ -n "$HOST" ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::HETZNER_HOST is not set, skipping. The VM polls origin once a minute and deploys itself (ops/watch-deploy.sh). Add HETZNER_HOST, HETZNER_USER and HETZNER_SSH_KEY to deploy from Actions instead."
-          fi
+      - uses: actions/checkout@v7
+        if: ${{ !inputs.rollback }}
 
-      - name: Deploy ${{ github.ref_name }} to the urbancare VM
-        if: steps.creds.outputs.present == 'true'
-        uses: appleboy/ssh-action@v1.0.3
+      - uses: actions/setup-node@v7
+        if: ${{ !inputs.rollback }}
         with:
-          host: ${{ secrets.HETZNER_HOST }}
-          username: ${{ secrets.HETZNER_USER }}
-          key: ${{ secrets.HETZNER_SSH_KEY }}
-          command_timeout: 15m
-          script: |
-            set -euo pipefail
-            BRANCH="${{ github.ref_name }}"
-            if [ "$BRANCH" = prod ]; then
-              DIR=~/quill; TARGET=prod
-            else
-              DIR=~/quill-dev; TARGET=dev
-            fi
-            cd "$DIR"
-            git fetch origin "$BRANCH"
-            git checkout "$BRANCH" 2>/dev/null || git checkout -b "$BRANCH" "origin/$BRANCH"
-            git reset --hard "origin/$BRANCH"
-            bash ops/deploy.sh "$TARGET"
+          # The VM's Node major, so native modules built here load there.
+          node-version: 24
+          cache: npm
+
+      - name: Build dist and the production node_modules
+        if: ${{ !inputs.rollback }}
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          # The VM is Ubuntu 24.04 on x86_64 like this runner, so native
+          # modules installed here (sharp and the like) run there as they are.
+          npm prune --omit=dev --no-audit --no-fund
+          [ -f dist/main.js ] || { echo "::error::the build left no dist/main.js"; exit 1; }
+          tar -czf "$RUNNER_TEMP/release.tgz" dist node_modules package.json
+
+      - name: Ship to the VM
+        env:
+          HETZNER_HOST: ${{ secrets.HETZNER_HOST }}
+          HETZNER_USER: ${{ secrets.HETZNER_USER }}
+          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
+          HETZNER_KNOWN_HOSTS: ${{ secrets.HETZNER_KNOWN_HOSTS }}
+          ROLLBACK: ${{ inputs.rollback && 'true' || 'false' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$HETZNER_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$HETZNER_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # The key runs nothing but ops/ci-receive.sh, so the "command" is just its request.
+          vm() {
+            ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+              -o ServerAliveInterval=30 "$HETZNER_USER@$HETZNER_HOST" "$@"
+          }
+          if [ "$ROLLBACK" = true ]; then
+            vm rollback "$GITHUB_REF_NAME"
+          else
+            vm deploy "$GITHUB_REF_NAME" "$GITHUB_SHA" "$RUN_URL" < "$RUNNER_TEMP/release.tgz"
+          fi
