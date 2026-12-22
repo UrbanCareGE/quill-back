@@ -8,7 +8,7 @@ Multi-tenant chat backend. Built to replace TalkJS in `urbancare_monolith` and b
 
 ## Why this exists
 
-Urbancare currently uses TalkJS for apartment-wide group chat. Reasons for replacing it:
+Urbancare used TalkJS for apartment-wide group chat. Reasons for replacing it:
 
 - **Cost** — TalkJS's pricing scales with MAU; the apartment-management product would hit the paywall quickly.
 - **Design control** — `<Chatbox>` styling is constrained; chat UI never matched the rest of urbancare's surfaces.
@@ -33,7 +33,7 @@ In:
 
 Out (initially):
 - A built-in admin UI. The operator console is a separate app, **quill-admin** (repo `quill-admin`, checked out as `../quill_admin`, live at `quill-admin(-dev).urbancare.ge` since 2026-10-16); it only calls `/admin/**`.
-- Voice messages, link previews, **composer** emoji picker — these live in **the calling app's frontend**, not in Quill. See "Frontend features" below. (Message *reactions* are a different thing and are now in — they mutate an existing message, which is server state; see the reversal note in "Skip".)
+- Voice recording and the **composer** emoji picker: these live in **the calling app's frontend**, not in Quill. See "Frontend features" below. (Message *reactions* are a different thing and are in Quill; see "Limits on message reactions".)
 - Threaded replies, search. Defer. (Message edit/delete shipped; quote-reply rides the app-owned `metadata` bag and needs no Quill change.)
 - Distributed scaling (Redis adapter, multi-instance). Single instance until proven necessary.
 - Multi-instance cache invalidation. AppRegistry mutations update the local cache directly; for multi-instance deployment, add Mongo change streams on `chat_apps`.
@@ -43,11 +43,11 @@ Out (initially):
 ## Tech stack
 
 ```
-Runtime:          Node 22 LTS
+Runtime:          Node 24 (the VM and the deploy workflow)
 Framework:        NestJS 11.x
 WebSocket:        @nestjs/websockets + @nestjs/platform-socket.io (Socket.IO v4)
 HTTP:             @nestjs/platform-express
-Database:         MongoDB (shared cluster with urbancare_monolith, separate collections)
+Database:         MongoDB (Quill's own database, `QUILL_DB_NAME`: `quill-prod`, `quill-dev`)
 ODM:              @nestjs/mongoose + mongoose 8.x
 Validation:       class-validator + class-transformer
 JWT/signing:      Node's built-in `crypto.createHmac` (no jsonwebtoken needed)
@@ -87,22 +87,9 @@ The `appId` is a partition key — every Mongoose schema (`Room`, `Participant`,
 
 ### App registry
 
-**Source of truth is `chat_apps` (Mongo).** Each row carries the appId (= `_id`), label, and the app's private key envelope-encrypted under `QUILL_MASTER_KEY` (see `chat_apps` schema). On boot, `AppRegistry.onModuleInit` reads every non-revoked row, decrypts each `encryptedKey`, and caches plaintext keys in memory:
+**Source of truth is `chat_apps` (Mongo).** Each row carries the appId (= `_id`), label, and the app's private key envelope-encrypted under `QUILL_MASTER_KEY` (see `chat_apps` schema). On boot, `AppRegistry.onModuleInit` reads every non-revoked row, decrypts each `encryptedKey`, and caches plaintext keys in memory.
 
-```typescript
-class AppRegistry {
-  // hot-path lookups for guards
-  getKey(appId): string | null;
-  findAppByKey(key): string | null;
-
-  // admin mutations — update DB then cache, return plaintext key once
-  async register(label): Promise<{ appId, privateKey, label }>;
-  async rotate(appId): Promise<{ privateKey } | null>;
-  async unregister(appId): Promise<boolean>;
-  async list(): Promise<AppSnapshot[]>;
-  async reload(): Promise<void>;   // rebuild cache from DB
-}
-```
+Guards look keys up in that cache (`getKey`, `findAppByKey`). The admin mutations (`register`, `rotate`, `unregister`) write Mongo first, then the cache; `register` and `rotate` return the plaintext key once. `reload()` rebuilds the cache. See `src/auth/app-registry.service.ts`.
 
 **Required env vars** — boot crashes if any is missing or malformed:
 
@@ -199,7 +186,7 @@ The app's backend signs because **it's the only one that can authenticate the us
 
 ### App backend integration (urbancare monolith side)
 
-Mint signatures via a new endpoint:
+The monolith mints signatures at:
 
 ```
 GET /api/chat/session
@@ -221,48 +208,19 @@ fun mintSession(@CurrentUser user: UserDoc): ChatSessionRes {
 }
 ```
 
-### Quill WS handshake guard
+### Quill WS handshake check
 
-```typescript
-canActivate(ctx: ExecutionContext): boolean {
-  const client: Socket = ctx.switchToWs().getClient();
-  const { userId, appId, signature } = client.handshake.auth;
-
-  if (!userId || !appId || !signature) return false;
-  const key = this.registry.getKey(appId);
-  if (!key) return false;
-
-  const expected = createHmac('sha256', key).update(userId).digest('hex');
-  if (!timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return false;
-
-  client.data.userId = userId;
-  client.data.appId = appId;
-  return true;
-}
-```
+A Socket.IO middleware registered in `ChatGateway.afterInit` runs `verifyWsHandshake` (`src/auth/ws-session.guard.ts`) before the connection is established, so a bad handshake reaches the client as `connect_error`. It requires `appId`, `userId` and `signature`, both ids as 24-hex ObjectIds, a known app, and a valid signature, then sets `socket.data.appId` and `socket.data.userId`. `WsSessionGuard` on the message handlers only re-checks that those are set.
 
 ### Internal-key guard
 
-For monolith → Quill REST calls (room create, add/remove participant, etc.):
-
-```typescript
-canActivate(ctx: ExecutionContext): boolean {
-  const req = ctx.switchToHttp().getRequest();
-  const auth = req.headers.authorization;
-  if (!auth?.startsWith('Bearer ')) return false;
-  const key = auth.slice(7);
-  const appId = this.registry.findAppByKey(key);
-  if (!appId) return false;
-  req.appContext = { appId };
-  return true;
-}
-```
+`InternalKeyGuard` (`src/auth/internal-key.guard.ts`) covers the app backend's REST calls (`/internal/**`): it finds the app by the `Authorization: Bearer <private key>` header, answers 401 otherwise, and sets `req.appContext = { appId }`, which scopes every query.
 
 ---
 
 ## Data model
 
-All collections share a Mongo cluster with urbancare_monolith but use distinct collection names and are written to **only by Quill**. The monolith never reaches into Quill's collections directly.
+Quill has its own database per environment (`quill-prod`, `quill-dev`) on the VM's `mongod`, and **only Quill** writes to it. The monolith goes through the API and never reads Quill's collections.
 
 ### `chat_rooms`
 
@@ -284,9 +242,9 @@ Compound unique index `(appId, roomId)` — that pair, **not `_id`**, is the roo
 ```typescript
 {
   _id: ObjectId,
-  appId: string,           // indexed
-  roomId: string,
-  userId: string,          // app-scoped user id
+  appId: ObjectId,         // indexed
+  roomId: ObjectId,
+  userId: ObjectId,        // app-scoped user id
   joinedAt: Date,
   lastReadAt?: Date,       // for unread counts + read receipts
 }
@@ -300,15 +258,15 @@ Compound index for room lookups: `(appId, userId)` — for listing a user's room
 ```typescript
 {
   _id: ObjectId,
-  appId: string,           // indexed
-  roomId: string,
-  senderId: string,        // app-scoped userId
+  appId: ObjectId,         // indexed
+  roomId: ObjectId,
+  senderId: ObjectId,      // app-scoped userId
   content: string,         // plain text; emoji are just Unicode chars
   createdAt: Date,
   attachments?: [
     {
       type: 'image' | 'audio' | 'file',
-      fileId: string,      // the *calling app's* file id, not Quill's
+      fileId: ObjectId,    // the *calling app's* file id, not Quill's
       mimeType?: string,
       sizeBytes?: number,
       durationMs?: number, // for audio
@@ -332,7 +290,7 @@ Compound index for room lookups: `(appId, userId)` — for listing a user's room
 }
 ```
 
-Compound index for history pagination: `(appId, roomId, createdAt)`. **No index on `reactions`** — see below.
+Compound index for history pagination: `(appId, roomId, createdAt, _id)`. **No index on `reactions`** — see below.
 
 #### Reactions
 
@@ -434,12 +392,13 @@ Four things clients must get right:
 - **`hasMoreAfter` is the client's "detached" flag.** While detached, the view is not the live tail: drop incoming `message` events (they are durable server-side and will be read back), page forward with the existing `after=` endpoint, and show a "jump to latest" affordance that clears the state.
 - **404** covers both "no such message" and "exists, but in another room or tenant" — the lookup is pinned to `(appId, roomId)`, so ids from elsewhere are simply invisible.
 
-**These two routes are the only place the `(createdAt, _id)` tie-break is closed.** The shipped `before=` / `after=` cursors key on `createdAt` alone, so messages sharing a millisecond can be skipped or repeated at a page boundary. `findBeforeMessage` / `findAfterMessage` use the full tuple (`$or: [{createdAt: {$lt: at}}, {createdAt: at, _id: {$lt: id}}]`) because they anchor on a *message* rather than a timestamp. The history cursors were left alone on purpose: both shipped clients are built on their current semantics, and changing them buys nothing. Has-more is decided by fetching `limit + 1` and reporting whether the extra row came back, then dropping it. No new index — `{appId: 1, roomId: 1, createdAt: -1}` serves both, with `_id` only tie-breaking inside one timestamp.
+**These two routes are the only place the `(createdAt, _id)` tie-break is closed.** The shipped `before=` / `after=` cursors key on `createdAt` alone, so messages sharing a millisecond can be skipped or repeated at a page boundary. `findBeforeMessage` / `findAfterMessage` use the full tuple (`$or: [{createdAt: {$lt: at}}, {createdAt: at, _id: {$lt: id}}]`) because they anchor on a *message* rather than a timestamp. The history cursors were left alone on purpose: both shipped clients are built on their current semantics, and changing them buys nothing. Has-more is decided by fetching `limit + 1` and reporting whether the extra row came back, then dropping it. The index `{appId: 1, roomId: 1, createdAt: -1, _id: -1}` serves both; without the trailing `_id`, Mongo would sort every message in the room on each jump.
 
 ### Internal (private-key auth)
 
 ```
-POST   /internal/rooms                         { name? }
+PUT    /internal/rooms/{id}                    { name? }   # idempotent upsert; {id} is the app's own roomId
+GET    /internal/rooms/{id}/participants
 POST   /internal/rooms/{id}/participants       { userIds: [...] }
 DELETE /internal/rooms/{id}/participants/{userId}
 DELETE /internal/rooms/{id}                    # soft delete
@@ -480,7 +439,7 @@ react        { roomId, messageId, emoji } → ack: { ok:true, emoji: string|null
 
 Toggle semantics, one reaction per user per message (WhatsApp-style): a *different* emoji replaces the caller's previous one, the *same* emoji removes it. There is no separate "unreact" request — the ack's `emoji` (the value, or `null`) says which happened. `emoji` must be in the canonical set or the ack is `{ ok:false, reason:'INVALID_REACTION' }`.
 
-Like `subscribe`, `react` **resolves its ack on failure instead of throwing**. This is load-bearing, not stylistic: Nest does not apply global HTTP exception filters to gateways (`ExceptionFiltersContext.getGlobalMetadata()` returns `[]`), so a thrown `ApiException` reaches `BaseWsExceptionFilter.handleUnknownError`, which flattens it to a generic `{status:'error', message:'Internal server error'}` on the `exception` channel **and never resolves the ack** — the client just times out with no error key. `reason` carries an `ExcKey` so clients share one error map with REST. (`send` still throws and has this problem — see backlog.)
+Like `subscribe`, `react` **resolves its ack on failure instead of throwing**. This is load-bearing, not stylistic: Nest does not apply global HTTP exception filters to gateways (`ExceptionFiltersContext.getGlobalMetadata()` returns `[]`), so a thrown `ApiException` reaches `BaseWsExceptionFilter.handleUnknownError`, which flattens it to a generic `{status:'error', message:'Internal server error'}` on the `exception` channel **and never resolves the ack** — the client just times out with no error key. `reason` carries an `ExcKey` so clients share one error map with REST. (`send` still throws, so a rejected send never resolves its ack.)
 
 The server validates that the connecting userId is a participant of any room they try to subscribe to. Subscriptions are not persistent — they're per-connection.
 
@@ -512,72 +471,11 @@ participant_remove { roomId, userId }     # NOT IMPLEMENTED — see backlog quil
 
 ---
 
-## Monolith integration (replaces TalkJS today)
+## Monolith integration
 
-The integration shape stays nearly identical to the current `ChatEventListener` — only the HTTP client changes.
+The urbancare monolith's `chat` module calls `/internal/**` through `commons/quill/QuillGatewayApi`, with the app key as the bearer. It creates one room per apartment (the apartment id is the `roomId`), adds and removes participants as residents join and leave, and edits and deletes messages. It also mints each user's signature at `GET /api/chat/session` and receives the notify callback below. `../CLAUDE.md` maps all three consumers (monolith, web, mobile).
 
-### Replace `TalkJSApi` / `TalkJSService`
-
-```
-commons/talkjs/  →  commons/quill/
-  TalkJSApi.kt     →  QuillGatewayApi.kt
-  TalkJSService.kt →  (deleted; QuillSystemService inside core/chat directly calls QuillGatewayApi)
-```
-
-`QuillGatewayApi` is a Feign client with the same shape:
-
-```kotlin
-interface QuillGatewayApi {
-    @PostExchange("/internal/rooms")
-    fun createRoom(@RequestHeader("Authorization") auth: String, @RequestBody req: CreateRoomReq): RoomRes
-
-    @PostExchange("/internal/rooms/{roomId}/participants")
-    fun addParticipants(@RequestHeader("Authorization") auth: String, @PathVariable roomId: String, @RequestBody req: AddParticipantsReq)
-
-    @DeleteExchange("/internal/rooms/{roomId}/participants/{userId}")
-    fun removeParticipant(@RequestHeader("Authorization") auth: String, @PathVariable roomId: String, @PathVariable userId: String)
-
-    @DeleteExchange("/internal/rooms/{roomId}")
-    fun deleteRoom(@RequestHeader("Authorization") auth: String, @PathVariable roomId: String)
-}
-```
-
-### Event listener becomes thinner
-
-```kotlin
-@Component
-class ChatEventListener(
-    private val chatApiService: ChatApiService,
-) {
-    @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT)
-    fun onApartmentCreated(event: ApartmentCreatedEvent) {
-        chatApiService.createApartmentRoom(event.apartmentId)
-    }
-
-    @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT)
-    fun onUserJoinApartment(event: UserJoinedApartmentEvent) {
-        chatApiService.addUserToApartmentRoom(event.userId, event.apartmentId)
-    }
-
-    @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT)
-    fun onUserLeaveApartment(event: UserLeftApartmentEvent) {
-        chatApiService.removeUserFromApartmentRoom(event.userId, event.apartmentId)
-    }
-}
-```
-
-**No `UserCreatedEvent` or `UserUpdatedEvent` listeners** — Quill doesn't mirror user profiles. The frontend hydrates sender info from urbancare's existing `/api/apartment/{id}/members` endpoint.
-
-### `ChatDoc` / `ChatRepository` change
-
-Today: `ChatDoc(apartmentId)`. After: drop entirely OR repurpose to store the room id Quill returned. Simpler is to store `apartmentRoomId: String` directly on `ApartmentDoc` and delete the `chats` collection.
-
-### Frontend (`urbancare_front`) changes
-
-- Add `/api/chat/session` endpoint (mints signature).
-- Replace `@talkjs/react` with `socket.io-client`.
-- Delete `Chat.tsx`, `ChatProvider.tsx`, related files.
-- Build chat UI from scratch — see "Frontend features" below.
+**Quill doesn't mirror user profiles**, so the monolith sends it no user-created or user-updated events. Clients resolve sender names from the app (urbancare: `/api/apartment/{id}/members`).
 
 ### Push notifications — the notify callback (BUILT)
 
@@ -604,7 +502,7 @@ POST {chat_apps.callbackUrl}
 
 **Where it fires**: `ChatGateway.onSend`, after the room emit, as `void this.push.notify(...)` — never awaited, so it can never touch ack latency. Not in `MessageService.send`, which future REST sends reuse and which owns no broadcast: the callback belongs with the delivery path and must not fire for a send that never reached the room.
 
-**Selection rule — Quill filters nothing.** No recipient selection, no online-skip, no throttle. This supersedes the older sketch above it (which proposed exactly that): Quill *cannot* select correctly, since recipients are a function of `metadata.mentions`, which only the app understands. And skipping a user because one socket happens to be open would silently drop a **durable** notification row for anyone sitting on a stale background tab. Sending everything and letting the app be the policy decision point is the cheaper mistake. `ConnectionRegistry.hasActive` is deliberately not consulted.
+**Selection rule — Quill filters nothing.** No recipient selection, no online-skip, no throttle. Quill *cannot* select correctly, since recipients are a function of `metadata.mentions`, which only the app understands. And skipping a user because one socket happens to be open would silently drop a **durable** notification row for anyone sitting on a stale background tab. Sending everything and letting the app be the policy decision point is the cheaper mistake. `ConnectionRegistry.hasActive` is deliberately not consulted.
 
 **Delivery is best-effort by design**: one attempt with a 5s timeout, one retry after 1s, then a `logger.warn` carrying the `messageId` and it's gone. No queue, no persistence, no backoff ladder. The message itself is already durable in Mongo and readable over history, so a dropped callback costs a notification, never a message. `notify` never throws — it is called un-awaited, where an escaping rejection would become an unhandled promise rejection.
 
@@ -623,102 +521,28 @@ The trade being accepted: Quill now makes one outbound HTTP call per chat messag
 
 ## Frontend features (in calling apps, not in Quill)
 
-Quill ships a backend. Each consuming app builds its own chat UI. For urbancare_front specifically:
-
-### Effort estimates (recorded for planning)
-
-| Feature | Effort | Notes |
-|---|---|---|
-| Room list + active room view + composer | 5-7 days | Foundation |
-| Real-time delivery via WS | included | Built on `useChatSocket` hook |
-| Optimistic sending + retry | 1 day | |
-| Typing indicators | 0.5 day | Server emits `typing` event |
-| Read receipts | 0.5 day | Built on `lastReadAt` |
-| Image / file attachments | 1 day | Reuse `FileService.uploadProtectedFile` |
-| Emoji picker | 0.5 day | `emoji-picker-react`, desktop only (mobile uses OS keyboard) |
-| Voice messages | 3-5 days | MediaRecorder + waveform via wavesurfer.js, hold-or-tap UX |
-| Link previews | 1-2 days | **Server-side fetch** in Quill, with SSRF protections (block private IPs, size cap, redirect cap) |
-| Push notifications | 1 day | Wire FCM in monolith via Quill callback |
-| Mobile (Flutter) parity | TBD | After web is done |
-
-### Frontend structure (urbancare_front)
-
-```
-src/
-  app/(home)/apartment/[apartmentId]/chat/
-    page.tsx                  → ChatLayout (list + active room)
-  components/chat/
-    ChatRoomList.tsx          → rooms with last message + unread badge
-    ChatRoom.tsx              → message thread + composer for one room
-    MessageList.tsx           → virtualized, infinite-scroll-up
-    MessageBubble.tsx         → sender, content, time, grouping
-    Composer.tsx              → autosize textarea, send-on-enter
-    EmojiPicker.tsx           → desktop-only popover
-    VoiceRecorder.tsx         → MediaRecorder + waveform
-    LinkPreviewCard.tsx
-    TypingIndicator.tsx
-    ReadReceipts.tsx
-  hooks/chat/
-    use-chat-session.ts       → mints + caches signature from /api/chat/session
-    use-chat-socket.ts        → singleton WS, reconnect, subscription registry
-    use-room-messages.ts      → infinite query for history, merges WS messages
-    use-room-list.ts
-  service/
-    chat-service.ts           → wrappers around socket.emit and the few REST endpoints
-  model/dto/
-    chat.dto.ts               → Room, Message, ChatEvent (matches Quill server types)
-```
-
-`use-chat-socket.ts` is the load-bearing piece — single shared WS connection across the app, context-exposed, with reconnection + missed-message backfill. Budget a day to get this right.
+Quill ships a backend; each consuming app builds its own chat UI, including the composer's emoji picker and voice recording. Urbancare's clients are `urbancare_front/src/hooks/chat/` (web) and `urbancare_mobile/lib/features/chat/` (Flutter); `../CLAUDE.md` maps them. Link previews are the split case: Quill fetches them server-side (`src/message/link-preview.service.ts`, with SSRF guards) and clients only render them.
 
 ---
 
 ## Project structure (Quill itself)
 
 ```
-quill/
-├── package.json
-├── package-lock.json
-├── tsconfig.json
-├── nest-cli.json
-├── Dockerfile                              # node:22-alpine + dist
-├── .env.example
-├── README.md
-├── CLAUDE.md                               # ← this file
+quill_backend/
+├── .github/workflows/deploy.yml   # build and ship on a push to dev / prod
+├── Dockerfile                     # does not build, see "Tech stack"
+├── scripts/                       # smoke tests and one-off DB scripts (never against prod)
 └── src/
-    ├── main.ts                             # bootstrap, Socket.IO adapter
-    ├── app.module.ts
-    ├── auth/
-    │   ├── app-registry.service.ts         # env-backed Map for MVP
-    │   ├── ws-session.guard.ts             # validates signature on WS handshake
-    │   ├── internal-key.guard.ts           # for /internal/** endpoints
-    │   └── auth.module.ts
-    ├── room/
-    │   ├── room.controller.ts              # /internal/rooms
-    │   ├── room.service.ts
-    │   ├── room.schema.ts                  # Mongoose schema for chat_rooms
-    │   └── room.module.ts
-    ├── participant/
-    │   ├── participant.schema.ts
-    │   ├── participant.service.ts
-    │   └── participant.module.ts
-    ├── message/
-    │   ├── message.controller.ts           # GET /rooms/{id}/messages[/{mid}][/around/{mid}]
-    │   ├── message.service.ts
-    │   ├── message.schema.ts
-    │   ├── link-preview.service.ts         # OG scraper with SSRF guards
-    │   └── message.module.ts
-    ├── ws/
-    │   ├── chat.gateway.ts                 # @WebSocketGateway, Socket.IO event handlers
-    │   ├── connection-registry.service.ts  # in-memory userId → Set<Socket>
-    │   └── ws.module.ts
-    ├── push/                               # BUILT
-    │   ├── push.service.ts                 # signed notify POST to the app's callbackUrl
-    │   └── push.module.ts
-    └── common/
-        ├── exceptions/                     # ApiException + filter
-        ├── config/                         # @nestjs/config schema
-        └── shared-events.ts                # WS event payload types (shareable with frontend)
+    ├── main.ts, app.module.ts
+    ├── admin/          # /admin/**: app lifecycle and the read-only stats
+    ├── auth/           # AppRegistry (chat_apps + in-memory cache), KeyVault, signatures, guards
+    ├── room/           # /internal/rooms, chat_rooms
+    ├── participant/    # /internal participants, the user-facing roster, chat_participants
+    ├── message/        # history, /internal edit and delete, reactions, link previews, chat_messages
+    ├── ws/             # chat.gateway.ts, ws-events.ts (the wire types clients copy),
+    │                   #   ConnectionRegistry, RoomBroadcaster (HTTP code → Socket.IO rooms)
+    ├── push/           # the signed notify POST to an app's callbackUrl
+    └── common/         # config, exceptions, pipes, transformers, utils, /health, /config
 ```
 
 ### Naming conventions
@@ -735,22 +559,19 @@ Findings from a TalkJS-vs-Quill architecture review (2026-05). Tackle gradually 
 
 > Context on the verdict: Quill's big bets are sound — it copied the parts of TalkJS that scale (`lastReadAt` watermark over per-message `readBy`; caller-supplied room IDs; no profile storage; notifications delegated to the app via callback) and dropped the parts that don't. The gaps below are mostly correctness/security seams in the message-delivery path, plus doc-vs-code drift that would inject bugs into the frontend build.
 
-### Now — message-delivery correctness/security (cheap before the frontend ships)
+### Now: message-delivery correctness and security
 
 - [ ] **Reject empty messages.** `content` is `@IsString() @MaxLength(4000)` with no minimum and the schema defaults it to `''`, so `{content:''}` with no attachments persists a junk row and broadcasts an empty bubble to the whole apartment. Fix in the single choke point both WS and REST funnel through — `MessageService.send()` (`src/message/message.service.ts`): trim `content`, reject when trimmed length is 0 **AND** no attachments (throw `ApiException(ExcKey.EMPTY_MESSAGE, …, 400)`), and persist the trimmed value. Do **not** put `@MinLength(1)` on `content` alone — it would wrongly reject valid attachment-only messages. (`message.dto.ts`, `ws/ws-events.ts` may carry an optional fast-fail validator, but the service is the source of truth.)
-- [x] **Forward (`after=`) history pagination so reconnect backfill works.** *(Done 2026-06.)* `findForward()` in `message.repository.ts` (`createdAt: {$gt}`, sort asc, cap 100); `MessageService.history` accepts `after`, shares an ISO parser with `before`, rejects both supplied (400); `after` query param wired in the controller. The `(createdAt,_id)` tuple-cursor tie-break is deferred as noted.
-- [ ] **Force-unsubscribe removed users + emit roster events.** `onSubscribe` checks participation only at subscribe-time; `ParticipantService.remove()` deletes the row but never kicks the socket, so a removed resident keeps receiving live broadcasts until they disconnect (authorization seam). In `remove()`, after the DB delete, loop **every** socket from `ConnectionRegistry.socketsFor(appId,userId)` (multiple tabs/devices) and `socket.leave(roomChannel(appId,roomId))` — this is the load-bearing fix and must run unconditionally. Then emit the spec'd `participant_add`/`participant_remove` to the room channel. **Wiring:** publish via a small leaf `RoomBroadcaster` (or Nest `EventEmitter2`) that `ParticipantService` writes and the gateway consumes — do **not** inject the Socket.IO `Server` into `ParticipantService` (`WsModule` already imports `ParticipantModule`; inverting it risks a circular dep). Single-instance only; `socket.leave` is process-local — revisit with the deferred Redis adapter.
+- [ ] **Force-unsubscribe removed users + emit roster events.** `onSubscribe` checks participation only at subscribe-time; `ParticipantService.remove()` deletes the row but never kicks the socket, so a removed resident keeps receiving live broadcasts until they disconnect (authorization seam). In `remove()`, after the DB delete, loop **every** socket from `ConnectionRegistry.socketsFor(appId,userId)` (multiple tabs/devices) and `socket.leave(roomChannel(appId,roomId))` — this is the load-bearing fix and must run unconditionally. Then emit the spec'd `participant_add`/`participant_remove` to the room channel. **Wiring:** publish via the existing leaf `RoomBroadcaster` (`src/ws/room-broadcaster.service.ts`; it only emits today, so it also needs a method that makes sockets leave a room) — do **not** inject the Socket.IO `Server` into `ParticipantService` (`WsModule` already imports `ParticipantModule`; inverting it risks a circular dep). Single-instance only; `socket.leave` is process-local — revisit with the deferred Redis adapter.
 
 ### Soon
 
 - [ ] **Dedup sends on `clientTempId`.** CLAUDE.md tells clients to retry on the 10s ack timeout, but nothing dedups → a write that lands after timeout creates a duplicate broadcast. `clientTempId` is echoed for optimistic UI but never persisted. Make `(appId, roomId, senderId, clientTempId)` an idempotency key: a **partial** unique index (`partialFilterExpression: { clientTempId: { $exists: true } }` — not sparse, and **no TTL** — a Mongo TTL deletes the whole message doc), plumb `clientTempId` through `send()` + `repo.create()`, then catch `isDuplicateKeyError` (helper in `common/utils/mongo-errors.ts`) and re-query to return the original. Sends that omit `clientTempId` are excluded from the index and behave as today.
-- [x] **Build the `PushService` callback + pin reverse-auth** (resolves open-question #2). **DONE** — see "Push notifications — the notify callback" for the shipped contract. Landed as specified in the placement and auth: fire-and-forget in `ChatGateway.onSend` after the broadcast emit, never awaited; `X-Quill-Signature = HMAC-SHA256(rawBody, appPrivateKey)` via the new `signBody` in `auth/signature.ts` (same primitive as the user signature, zero new secrets, receiver verifies over raw bytes); body-only signing, no timestamp — the payload's `messageId` is the dedupe handle if replay ever matters; `callbackUrl` added to `chat_apps` with `PATCH /admin/apps/:appId` to set it. **Two things were decided the other way**, both deliberately: the payload is `{appId, roomId, messageId, senderId, content, createdAt, metadata}` rather than `{userId, roomId, message}` — there is no single `userId`, because Quill does **no recipient selection**; and there is **no `ConnectionRegistry.hasActive()` filter and no throttle**, because the app is the policy decision point and an online-skip would silently drop a durable notification row for a user with a stale background tab. Retry policy: one attempt (5s), one retry after 1s, then warn and drop.
-- [x] **Reconcile the WS protocol doc with shipped code** *(Done 2026-06.)* `read` now documented as `{roomId, upTo: ISO}` (watermark); reconnect documented as `?after=` (forward) / `?before=` (scroll-up); `participant_add`/`participant_remove`/`message_update` flagged NOT IMPLEMENTED in the Server→client section so the frontend doesn't build against them.
 
 ### Later — cheap internal hardening
 
 - [ ] **`room.upsert` race → typed exception.** `RoomRepository.upsert` (`src/room/room.repository.ts`) throws a raw `Error('…disappeared after upsert')` if a DELETE races it, surfacing to the monolith Feign caller as an opaque 500 `UNHANDLED`. Add `ExcKey.CONFLICT` and throw `ApiException(ExcKey.CONFLICT, …, 409)` — **not** `ROOM_NOT_FOUND`/404 (the upsert *succeeded*, then raced). Skip the "retry once" — the path is effectively unreachable in the apartment-room-creation flow.
-- [ ] **Format-validate the signature header to 64 hex** before comparison, for input-validation consistency with the appId/userId ObjectId checks (lets you drop the `try/catch` around `Buffer.from` in `signature.ts`). Add a shared `SIGNATURE_REGEX = /^[0-9a-f]{64}$/` next to `OBJECT_ID_REGEX`; reject in `SignatureGuard` + `verifyWsHandshake`. Note: frame this as validation hygiene, **not** as closing a timing oracle — the length compare leaks only "is it 64 chars," which the attacker already knows; the real compare is already `timingSafeEqual`. Handshake rate-limiting stays deferred (open-question #5).
+- [ ] **Format-validate the signature header to 64 hex** before comparison, for input-validation consistency with the appId/userId ObjectId checks (lets you drop the `try/catch` around `Buffer.from` in `signature.ts`). Add a shared `SIGNATURE_REGEX = /^[0-9a-f]{64}$/` next to `OBJECT_ID_REGEX`; reject in `SignatureGuard` + `verifyWsHandshake`. Note: frame this as validation hygiene, **not** as closing a timing oracle — the length compare leaks only "is it 64 chars," which the attacker already knows; the real compare is already `timingSafeEqual`. Handshake rate-limiting stays deferred (open question 2, rate limits).
 - [ ] **Index `chat_rooms` on `(appId, deleted)`** (`room.schema.ts`, same explicit style as `MessageSchema.index`). Point lookups are fine today; this is forward-looking for a future "list active rooms for app" query. (No participant index needed — `findByRoom(appId,roomId)` is already served as a prefix of the unique `(appId,roomId,userId)` index.)
 
 ### Rejected (considered, declined)
@@ -760,23 +581,15 @@ Findings from a TalkJS-vs-Quill architecture review (2026-05). Tackle gradually 
 
 ### Skip (correct anti-goals; revisit only if a second consuming app demands them)
 
-Per-message `readBy` (TalkJS's own ~≤300-participant cap is the evidence this is the wrong call for apartment-wide rooms), ~~emoji reactions~~ (**reversed 2026-08 — shipped, see below**), threaded replies, ~~message edit/delete~~ (shipped), message search, presence service. Nothing in the schema paints these into a corner — `replyToId` is still reserved as a v2 field, and presence is derivable from `ConnectionRegistry`.
+Per-message `readBy` (TalkJS's own ~≤300-participant cap is the evidence this is the wrong call for apartment-wide rooms), threaded replies, message search, presence service. Nothing in the schema paints these into a corner: `replyToId` is still reserved as a v2 field, and presence is derivable from `ConnectionRegistry`.
 
-#### Reversal: emoji reactions are now IN (2026-08)
+#### Limits on message reactions
 
-This entry previously read "emoji reactions" as a correct anti-goal, on the reasoning that emoji belong in the calling app's frontend. **The UrbanCare product owner has explicitly asked for message reactions on both clients (web + Flutter), so the decision is reversed deliberately** — recorded here rather than left as doc-vs-code drift.
+Reactions are in Quill, unlike the composer's emoji picker, because a reaction is a per-user mutation of an *existing* message. That is server state: no frontend can produce it, and `metadata` can't carry it because it is written once at insert. The limits around the feature:
 
-Why the original reasoning didn't survive contact:
-
-- The anti-goal conflated two different things. An **emoji picker in the composer** genuinely is frontend-only — emoji are just Unicode inside `content`, and Quill never needs to know. A **reaction** is not: it is a per-user mutation of an *existing* message, which is server state by definition. No amount of frontend work can produce it.
-- It could not be smuggled through `metadata` either. `metadata` is written once at insert and there was, decisively, **no user-authenticated message-mutation path at all** — `edit` and `remove` are both `/internal`, app-private-key gated. Reactions therefore required the first such path (`react` over WS), which is the actual new capability here.
-- The "revisit only if a second consuming app demands them" bar was the wrong bar. It was written for features that add *ongoing* complexity; reactions add one optional schema field, two atomic update ops and one WS event, and cost nothing when unused (absent field → `undefined`, no migration).
-
-What was **kept** from the anti-goals, and is not reversed:
-
-- **No threaded replies. Quill is still not a Slack/Discord.** The reply feature the clients are building is *quote-reply* — a single denormalized reference carried in the app-owned `metadata` bag, fixed at send time, rendered inline above the bubble. That needs **zero** Quill change and is fully compatible with "no threads": there is no sub-conversation, no thread view, no reply count, no `replyToId` on the schema. A real thread view would still need this anti-goal reversed explicitly, and it has not been.
-- **No arbitrary emoji picker for reactions.** The reaction set is a fixed, server-validated six (`👍 ❤️ 😂 😮 😢 🙏`, `src/message/reactions.ts`). That is what keeps the reversal cheap: no picker dependency on either client, no grapheme-safe validation problem server-side (skin-tone modifiers and ZWJ sequences are simply rejected), and a bounded per-message bucket count. Composer emoji stay frontend-only as before.
-- **No per-message `readBy`.** Reactions look superficially similar — a per-user field on a message — but the cardinality argument is different: `readBy` grows to *every* participant on *every* message, whereas reactions are opt-in, rare, and one entry per reacting user. The `lastReadAt` watermark stays.
+- **No threaded replies. Quill is not a Slack/Discord.** The clients' reply feature is *quote-reply*: a single denormalized reference carried in the app-owned `metadata` bag, fixed at send time, rendered inline above the bubble. It needs no Quill change: there is no sub-conversation, no thread view, no reply count, no `replyToId` on the schema. A real thread view would need this anti-goal reversed explicitly.
+- **No arbitrary emoji for reactions.** The set is a fixed, server-validated six (`👍 ❤️ 😂 😮 😢 🙏`, `src/message/reactions.ts`). That keeps the feature cheap: no picker dependency on either client, no grapheme-safe validation problem server-side (skin-tone modifiers and ZWJ sequences are simply rejected), and a bounded per-message bucket count.
+- **No per-message `readBy`.** It looks like reactions (a per-user field on a message), but `readBy` grows to *every* participant on *every* message, whereas reactions are opt-in, rare, and one entry per reacting user. The `lastReadAt` watermark stays.
 
 See "Reactions" under the data model and the WebSocket protocol section for the shipped shape.
 
@@ -784,13 +597,10 @@ See "Reactions" under the data model and the WebSocket protocol section for the 
 
 ## Open questions / deferred decisions
 
-1. **Domain**: `chat.urbancare.ge`? Subdomain per app? Single quill domain across apps? Probably single domain (`quill.example.com` or similar) with `appId` differentiating at the auth layer.
-2. ~~**Push callback auth shape**~~ — **RESOLVED**. Same per-app key, signed in the reverse direction: `X-Quill-Signature = HMAC-SHA256(rawBody, appPrivateKey)` plus `X-Quill-App-Id`, verified over the raw bytes. See "Push notifications — the notify callback". The target is per-app `chat_apps.callbackUrl`, not a fixed `/internal/quill/notify` path — urbancare mounts it at `POST /public/chat/quill/notify`.
-3. **Migration**: TalkJS message history. Currently on free tier with "Test Mode" banner; assume no migration needed.
-4. **Reconcile job**: nightly cron that walks each app's intended membership (queried via app callback) vs Quill's actual participants and fixes drift. Defer until first drift bug surfaces.
-5. **Rate limits**: per-user message rate cap to mitigate spam/abuse. Defer until needed; trivial to add as a Nest interceptor.
-6. **Logging / audit**: should Quill maintain its own audit trail of room/participant changes? Probably yes — single audit collection (`chat_audit_events`) keyed by `(appId, ...)`. Defer.
-7. **Schema migrations**: how do we version Mongoose schemas without downtime? Nest's `OnModuleInit` script approach is fine for v1. Revisit at v2.
+1. **Reconcile job**: nightly cron that walks each app's intended membership (queried via app callback) vs Quill's actual participants and fixes drift. Defer until first drift bug surfaces.
+2. **Rate limits**: per-user message rate cap to mitigate spam/abuse. Defer until needed; trivial to add as a Nest interceptor.
+3. **Logging / audit**: should Quill maintain its own audit trail of room/participant changes? Probably yes: a single audit collection (`chat_audit_events`) keyed by `(appId, ...)`. Defer.
+4. **Schema migrations**: how do we version Mongoose schemas without downtime? Nest's `OnModuleInit` script approach is fine for v1. Revisit at v2.
 
 ---
 
@@ -801,34 +611,3 @@ See "Reactions" under the data model and the WebSocket protocol section for the 
 - Quill is not a presence service. Online/offline is derived from connection state (`connection-registry`), not a long-lived field. Apps that need rich presence can build on it.
 - Quill does not store files. File storage is the calling app's job; Quill stores `fileId` references and trusts the app to resolve them.
 - Quill does not validate file types or sizes. The calling app does that at upload time.
-
----
-
-## References (urbancare-specific context)
-
-Paths below are relative to the urbancare checkout, `~/basement/projects/urbancare/`
-(`../../urbancare/` from here).
-
-- Existing TalkJS integration: `urbancare_monolith/src/main/kotlin/ge/urbancare/core/commons/talkjs/` (`TalkJSApi.kt`, `TalkJSService.kt`, `TalkJSRequests.kt`) — to be deleted.
-- Existing chat module: `urbancare_monolith/src/main/kotlin/ge/urbancare/core/chat/` — `ChatEventListener.kt` keeps the same shape with the listener body swapped to `QuillGatewayApi` calls.
-- Existing frontend chat: `urbancare_front/src/components/chat/Chat.tsx`, `src/components/provider/ChatProvider.tsx` — to be deleted and rebuilt.
-- Spring event conventions urbancare uses (BEFORE_COMMIT vs AFTER_COMMIT, async listener actorId rule) — see `urbancare_monolith/CLAUDE.md`.
-
----
-
-## Roadmap (rough)
-
-| Phase | Scope | Estimate |
-|---|---|---|
-| 0. Scaffold | Nest project, Mongoose schemas, env-backed app registry, guards | 1-2 days |
-| 1. REST internals | Create room, add/remove participants, soft-delete room | 2-3 days |
-| 2. WebSocket + send/receive | Connection auth, subscribe, send, broadcast, ack | 3-4 days |
-| 3. History + read receipts | Paginated message history, lastReadAt | 1-2 days |
-| 4. Monolith integration | Swap TalkJSService → QuillGatewayApi, `/api/chat/session` endpoint | 1-2 days |
-| 5. Frontend rebuild (urbancare_front) | useChatSession, useChatSocket, room list, active room, composer | 5-7 days |
-| 6. Polish | Optimistic sends, typing, read receipts, attachments | 3-5 days |
-| 7. Voice + emoji + link previews | See feature table above | 5-8 days |
-| 8. Push notifications | Callback to monolith → FCM | 1-2 days |
-| 9. Cutover | Feature flag toggle, deprecate TalkJS code | 1 day |
-
-**Total realistic: ~5-6 weeks of focused solo work to fully replace TalkJS.**
