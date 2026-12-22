@@ -4,6 +4,8 @@ Multi-tenant chat backend. Built to replace TalkJS in `urbancare_monolith` and b
 
 **Status: live.** Prod `quill.urbancare.ge` and dev `quill-dev.urbancare.ge` run on the urbancare VM, deployed on push; urbancare is tenant #1. This file began as the design spec and is kept as the source of truth for the code; operations (environments, deploy, env, local-dev safety) are in the folder map `../CLAUDE.md`.
 
+**Other projects learn Quill from the `learn-quill` skill** (`~/.claude/skills/learn-quill`, outside this repo). Anything an integrating app could notice (a route, event, field, limit, error key, signature, callback or delivery behaviour) changes the skill in the same piece of work, without being asked. How: `../CLAUDE.md`, "The learn-quill skill".
+
 ---
 
 ## Why this exists
@@ -473,7 +475,7 @@ participant_remove { roomId, userId }     # NOT IMPLEMENTED — see backlog quil
 
 ## Monolith integration
 
-The urbancare monolith's `chat` module calls `/internal/**` through `commons/quill/QuillGatewayApi`, with the app key as the bearer. It creates one room per apartment (the apartment id is the `roomId`), adds and removes participants as residents join and leave, and edits and deletes messages. It also mints each user's signature at `GET /api/chat/session` and receives the notify callback below. `../CLAUDE.md` maps all three consumers (monolith, web, mobile).
+The urbancare monolith's `chat` module calls `/internal/**` through `commons/quill/QuillGatewayApi`, with the app key as the bearer. It creates one room per apartment (the apartment id is the `roomId`), adds and removes participants as residents join and leave, and edits and deletes messages. It also mints each user's signature at `GET /api/chat/session` and receives the notify callback below. `../CLAUDE.md` maps every consumer: urbancare's monolith, web and mobile, and Basement.
 
 **Quill doesn't mirror user profiles**, so the monolith sends it no user-created or user-updated events. Clients resolve sender names from the app (urbancare: `/api/apartment/{id}/members`).
 
